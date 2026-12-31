@@ -1,0 +1,27 @@
+name: firmware
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    strategy:
+      matrix:
+        include:
+          - {name: release, flags: 'symbols'}
+          - {name: asan-ubsan, flags: 'CXX=clang++ SANITIZE=address,undefined'}
+          - {name: tsan, flags: 'CXX=clang++ SANITIZE=thread'}
+    name: ${{ matrix.name }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install static OpenSSL and Clang sanitizers
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libssl-dev zlib1g-dev libzstd-dev pkg-config clang
+      - name: Verify ABI layouts, ELF symbol floor, self-test and integration suite
+        run: |
+          sudo -n prlimit --pid "$$" --memlock=33554432:33554432
+          make -j2 test ${{ matrix.flags }}

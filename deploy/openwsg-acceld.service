@@ -1,0 +1,24 @@
+[Unit]
+Description=OpenWSG Pure-SHM v3 multi-engine compute daemon
+After=local-fs.target
+
+[Service]
+Type=exec
+User=openwsg
+Group=openwsg
+EnvironmentFile=-/etc/openwsg/acceld.conf
+ExecStartPre=/usr/local/libexec/openwsg-acceld-prepare.sh
+EnvironmentFile=-/run/openwsg/acceld.env
+ExecStart=/usr/local/bin/openwsg-acceld --engines ${OPENWSG_ENGINES} --public-key ${OPENWSG_PUBLIC_KEY} --quota ${OPENWSG_QUOTA} --dispatch-cpu ${OPENWSG_DISPATCH_CPU} --cpu-affinity ${OPENWSG_WORKER_CPUS} $OPENWSG_ARGS
+CPUSchedulingPolicy=other
+Nice=-5
+Restart=always
+RestartSec=100ms
+RuntimeDirectory=openwsg
+RuntimeDirectoryMode=0750
+RuntimeDirectoryPreserve=restart
+LimitMEMLOCK=infinity
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=multi-user.target
