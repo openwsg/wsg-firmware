@@ -1,4 +1,6 @@
+#include "calibrate.hpp"
 #include "edf_scheduler.hpp"
+#include "engine_registry.hpp"
 #include "model_fixture.hpp"
 #include "rt_client.hpp"
 #include "shm_fixture.hpp"
@@ -296,8 +298,9 @@ void restart_quota() {
             extra.tick(now);
         } while (now - start <= WSG_LEASE_NS);
         check(live.locked() && wsg_state(&c) == WSG_SUSPENDED && !h.active_slots &&
-              h.reserved_slots == 1 && !h.reaped && wsg_state(&a->slots[1].ctrl) == WSG_REJECTED &&
-              a->slots[1].ctrl.reject_reason == WSG_NO_QUOTA, "timeout lock surrendered quota");
+              h.reserved_slots == 1 && !h.reaped && extra.rejected() &&
+              extra.reject_reason() == WSG_NO_QUOTA && extra.index < 0,
+              "timeout lock surrendered quota");
         extra.release();
         live.suspend(true, RtClient::Pause::Standby);
     }
@@ -378,6 +381,250 @@ void concurrent_clients(const std::string& gpu_so, const std::string& pack_path)
     check(wsg_load(&h.dispatched) == count * 16 && wsg_load(&h.reserve_doorbell) == count &&
           wsg_load(&h.used_cost_units) == 0u, "dropped or repeated request");
 }
+
+void rt_hardening_regressions(const std::string& cpu_so, const std::string& gpu_so,
+                              const std::string& pack_path, const std::filesystem::path& dir) {
+    // 1. [RT-P0-5] Multi-engine 1 ns interleaved deadlines must cluster into 2 batches (not 8).
+    {
+        Recorder e0, e1;
+        e0.bk = WSG_CPU; e0.mask = WSG_ACCEL_MODE_BIT_A; e0.hash = 1001;
+        e1.bk = WSG_GPU; e1.mask = WSG_ACCEL_MODE_BIT_A; e1.hash = 1002;
+        auto a = test::make_arena({.units = 8, .engines = 2, .caps = WSG_CPU | WSG_GPU});
+        wsg::EdfScheduler edf(*a, std::vector<wsg::Backend*>{&e0, &e1});
+        uint64_t now = 10;
+        edf.step(now);
+        for (int i = 0; i < 8; ++i) {
+            WsgSlotSpec sp{};
+            sp.mode = WSG_MODE_A;
+            sp.backend = (i & 1) ? WSG_GPU : WSG_CPU;
+            sp.sample_rate = 48000u;
+            sp.channels = 1u;
+            sp.engine_id_hash = (i & 1) ? 1002u : 1001u;
+            check(wsg_claim_spec(a.get(), i, &sp, uint64_t(i + 1), a->header.session_id, nullptr),
+                  "cluster claim");
+        }
+        edf.step(++now);
+        for (int i = 0; i < 8; ++i) {
+            check(wsg_enter(a.get(), i, a->header.session_id, wsg_generation(&a->slots[i].ctrl), uint64_t(i + 1)),
+                  "cluster enter");
+            check(wsg_move(&a->slots[i].ctrl, WSG_RESERVED, WSG_ACTIVE), "cluster activate");
+            WsgRequest req{};
+            req.seq = 1;
+            req.deadline_ns = 1'000'000ULL + uint64_t(i); // 1 ns interleaving across engines
+            req.sample_rate = 48000u;
+            req.channels = 1u;
+            wsg_post(&a->slots[i], &req);
+            wsg_leave(&a->slots[i]);
+        }
+        edf.step(++now);
+        check(e0.batches == 1u && e1.batches == 1u &&
+              e0.order == std::vector<int>({0, 2, 4, 6}) &&
+              e1.order == std::vector<int>({1, 3, 5, 7}),
+              "1ns interleaved multi-engine deadlines shattered SIMD/GPU batches");
+    }
+
+    // 2. [RT-P1-4] Sample-rate scaled cost_units (96 kHz -> 2x, 192 kHz -> 4x).
+    {
+        Recorder cpu;
+        cpu.units = 2;
+        auto a = test::make_arena({.units = 6});
+        wsg::EdfScheduler edf(*a, cpu);
+        uint64_t now = 10;
+        edf.step(now);
+        WsgSlotSpec sp96{};
+        sp96.mode = WSG_MODE_A; sp96.backend = WSG_CPU; sp96.sample_rate = 96000u; sp96.channels = 1u;
+        check(wsg_claim_spec(a.get(), 0, &sp96, 1, a->header.session_id, nullptr), "96k claim");
+        edf.step(++now);
+        check(wsg_state(&a->slots[0].ctrl) == WSG_RESERVED &&
+              a->slots[0].ctrl.cost_units == 4u &&
+              a->header.used_cost_units == 4u, "96k did not scale cost_units 2x");
+        // Second 96 kHz slot needs 4 units, exceeding remaining 2 units -> WSG_NO_QUOTA.
+        check(wsg_claim_spec(a.get(), 1, &sp96, 2, a->header.session_id, nullptr), "96k over claim");
+        edf.step(++now);
+        check(wsg_state(&a->slots[1].ctrl) == WSG_REJECTED &&
+              a->slots[1].ctrl.reject_reason == WSG_NO_QUOTA, "96k over-budget admitted");
+    }
+
+    // 3. [RT-P1-6] Mode-B segment_gen discontinuity invokes reset(lane); Mode-A invalid payload delivers WSG_REPLY_INVALID.
+    {
+        wsg::LockedModel m(pack_path);
+        wsg::DynamicEngineBackend cpu_eng(cpu_so, {}, m.view(), 1, {});
+        wsg::EngineDispatch disp(cpu_eng);
+
+        auto a = test::make_arena({.units = 4});
+        wsg::EdfScheduler edf(*a, disp);
+        uint64_t now = 10;
+        edf.step(now);
+
+        // Slot 0: Mode-A bad payload size -> engine returns WSG_REPLY_INVALID -> delivered to client mailbox!
+        WsgSlotSpec spa{};
+        spa.mode = WSG_MODE_A; spa.backend = WSG_CPU; spa.sample_rate = 48000u; spa.channels = 1u;
+        check(wsg_claim_spec(a.get(), 0, &spa, 11, a->header.session_id, nullptr), "spy claim A");
+        // Slot 1: Mode-B segment_gen jump -> reset(lane) called even with contiguous cursor!
+        WsgSlotSpec spb{};
+        spb.mode = WSG_MODE_B; spb.backend = WSG_CPU; spb.sample_rate = 48000u; spb.channels = 1u;
+        spb.hop_frames = kHop; spb.delay_frames = kDelay;
+        check(wsg_claim_spec(a.get(), 1, &spb, 12, a->header.session_id, nullptr), "spy claim B");
+        edf.step(++now);
+        const uint64_t resets_after_admit = disp.lane_resets(1);
+
+        for (int i : {0, 1}) {
+            check(wsg_enter(a.get(), i, a->header.session_id, wsg_generation(&a->slots[i].ctrl), uint64_t(11 + i)),
+                  "spy enter");
+            check(wsg_move(&a->slots[i].ctrl, WSG_RESERVED, WSG_ACTIVE), "spy active");
+            wsg_leave(&a->slots[i]);
+        }
+        // Post invalid 16-byte Mode-A payload on slot 0 and hop 1 (segment_gen = 1) on slot 1.
+        {
+            check(wsg_enter(a.get(), 0, a->header.session_id, wsg_generation(&a->slots[0].ctrl), 11), "enter0");
+            WsgRequest bad_req{};
+            bad_req.seq = 1;
+            bad_req.deadline_ns = 5000;
+            bad_req.payload_bytes = 16; // test_engine expects sizeof(ModeARequest) == 776
+            wsg_post(&a->slots[0], &bad_req);
+            wsg_leave(&a->slots[0]);
+
+            check(wsg_enter(a.get(), 1, a->header.session_id, wsg_generation(&a->slots[1].ctrl), 12), "enter1");
+            wsg_store(&a->slots[1].stream.segment_gen, 1u);
+            a->slots[1].stream.hop_deadlines[0] = 5000;
+            wsg_store(&a->slots[1].stream.in_cursor, kHop);
+            wsg_leave(&a->slots[1]);
+        }
+        edf.step(++now);
+        edf.step(now += 50000);
+        {
+            check(wsg_enter(a.get(), 0, a->header.session_id, wsg_generation(&a->slots[0].ctrl), 11), "recv0");
+            WsgReply rep{};
+            check(wsg_receive(&a->slots[0], &rep) && rep.seq == 1 && rep.status == WSG_REPLY_INVALID,
+                  "WSG_REPLY_INVALID was swallowed instead of delivered");
+            wsg_leave(&a->slots[0]);
+        }
+        check(wsg_load(&a->slots[1].stream.wet_cursor) == kHop &&
+              disp.lane_resets(1) == resets_after_admit,
+              "unexpected reset on first segment");
+        // Now bump segment_gen (simulating client ring recovery after dry fallback) while keeping cursor contiguous!
+        {
+            check(wsg_enter(a.get(), 1, a->header.session_id, wsg_generation(&a->slots[1].ctrl), 12), "enter1b");
+            wsg_store(&a->slots[1].stream.segment_gen, 2u);
+            a->slots[1].stream.hop_deadlines[1] = 6000;
+            wsg_store(&a->slots[1].stream.in_cursor, 2 * kHop);
+            wsg_leave(&a->slots[1]);
+        }
+        edf.step(++now);
+        edf.step(now += 50000);
+        check(wsg_load(&a->slots[1].stream.wet_cursor) == 2 * kHop &&
+              disp.lane_resets(1) == resets_after_admit + 1u,
+              "segment_gen discontinuity did not reset Mode-B lane");
+    }
+
+    // 4. [RT-P0-5] Async Mode-B error reply advances consumed_cursor (no infinite loop) & stuck flight times out cleanly.
+    {
+        wsg::LockedModel m(pack_path);
+        wsg::DynamicEngineBackend gpu_eng(gpu_so, {}, m.view(), 1, {});
+        wsg::EngineDispatch gpu(gpu_eng, 4, 4);
+        gpu.set_flight_timeout_ns(2'000'000ULL); // 2 ms circuit-breaker timeout
+        auto a = test::make_arena({.units = 8, .engines = 1, .caps = WSG_GPU});
+        wsg::EdfScheduler edf(*a, gpu);
+        uint64_t now = mono_ns();
+        edf.step(now);
+        WsgSlotSpec sp{};
+        sp.mode = WSG_MODE_B; sp.backend = WSG_GPU; sp.sample_rate = 48000u; sp.channels = 1u;
+        sp.hop_frames = kHop; sp.delay_frames = kDelay;
+        check(wsg_claim_spec(a.get(), 0, &sp, 21, a->header.session_id, nullptr), "async err claim");
+        edf.step(++now);
+        check(wsg_enter(a.get(), 0, a->header.session_id, wsg_generation(&a->slots[0].ctrl), 21) &&
+              wsg_move(&a->slots[0].ctrl, WSG_RESERVED, WSG_ACTIVE), "async err active");
+        // Submit sentinel -777.0f -> async engine completes with WSG_REPLY_ERROR.
+        a->slots[0].stream.in_ring[0] = -777.0f;
+        a->slots[0].stream.hop_deadlines[0] = now + 1'000'000ULL;
+        wsg_store(&a->slots[0].stream.in_cursor, kHop);
+        wsg_leave(&a->slots[0]);
+        edf.step(++now);
+        check(gpu.busy(0), "async error hop not submitted");
+        while (gpu.busy(0)) {
+            usleep(50);
+            edf.step(mono_ns());
+        }
+        check(wsg_load(&a->slots[0].stream.consumed_cursor) == kHop &&
+              wsg_load(&a->slots[0].stream.wet_cursor) == 0u &&
+              !edf.step(mono_ns()),
+              "async Mode-B error failed to advance consumed_cursor or spun infinitely");
+
+        // Submit sentinel -999.0f -> async flight never completes; revoke slot and verify timeout frees slot & quota!
+        check(wsg_enter(a.get(), 0, a->header.session_id, wsg_generation(&a->slots[0].ctrl), 21), "hang enter");
+        a->slots[0].stream.in_ring[kHop] = -999.0f;
+        a->slots[0].stream.hop_deadlines[1] = mono_ns() + 1'000'000ULL;
+        wsg_store(&a->slots[0].stream.in_cursor, 2 * kHop);
+        wsg_leave(&a->slots[0]);
+        edf.step(mono_ns());
+        check(gpu.busy(0), "hang hop not submitted");
+        check(wsg_enter(a.get(), 0, a->header.session_id, wsg_generation(&a->slots[0].ctrl), 21), "revoke enter");
+        wsg_revoke(&a->slots[0].ctrl);
+        wsg_leave(&a->slots[0]);
+        usleep(3500);
+        edf.step(mono_ns());
+        edf.step(mono_ns() + 1);
+        check(!gpu.busy(0) && wsg_state(&a->slots[0].ctrl) == WSG_FREE &&
+              a->header.reserved_slots == 0u && a->header.used_cost_units == 0u,
+              "hung async flight leaked slot or quota past timeout");
+    }
+
+    // 5. [RT-P1-3] EngineRegistry slices per-engine workers < default_cpus.size() without throwing or dropping affinity.
+    {
+        cpu_set_t allowed{};
+        if (sched_getaffinity(0, sizeof(allowed), &allowed) == 0) {
+            std::vector<int> avail;
+            for (int c = 0; c < CPU_SETSIZE && avail.size() < 2; ++c)
+                if (CPU_ISSET(c, &allowed)) avail.push_back(c);
+            if (avail.size() >= 2) {
+                wsg::EngineRegistryManifest man{};
+                wsg::EngineManifestEntry e0{}, e1{};
+                e0.id = "openwsg.test.generic_cpu";
+                e0.engine_path = cpu_so;
+                e0.model_path = pack_path;
+                e0.workers = 0; // inherits default_workers == 2
+                e1.id = "openwsg.test.async_gpu";
+                e1.engine_path = gpu_so;
+                e1.model_path = pack_path;
+                e1.workers = 1; // slices 1 core from 2-core default_cpus!
+                man.engines.push_back(e0);
+                man.engines.push_back(e1);
+                wsg::EngineRegistry reg(man, 2, avail);
+                check(reg.count() == 2u &&
+                      (reg.backend_caps_mask() == (WSG_BACKEND_CAP_BIT(WSG_CPU) | WSG_BACKEND_CAP_BIT(WSG_GPU))) &&
+                      reg.items()[0].assigned_cpus.size() == 2u &&
+                      reg.items()[1].assigned_cpus.size() == 1u,
+                      "EngineRegistry dropped CPU slice for per-engine workers < default_cpus");
+            }
+        }
+    }
+
+    // 6. [RT-P0-1] ScopedTempArenaPath + custom build_calibration_request (1552B) + Mode-B-only calibration,
+    //    never touching a sentinel live arena file!
+    {
+        const auto sentinel_path = (dir / "sentinel_live_arena").string();
+        {
+            std::ofstream s(sentinel_path, std::ios::binary);
+            s << "LIVE_ARENA_DO_NOT_TOUCH";
+        }
+        wsg::LockedModel m(pack_path);
+        wsg::DynamicEngineBackend gpu_eng(gpu_so, {}, m.view(), 1, {});
+        check(gpu_eng.has_calibration_builder(), "missing custom build_calibration_request");
+        WsgRequest probe{};
+        check(gpu_eng.build_calibration_request(0, 1, 48000u, 192u, &probe) == 0 &&
+              probe.payload_bytes == 1552u, "custom calibration request size mismatch");
+        wsg::EngineDispatch gpu_disp(gpu_eng, 4, 4);
+        {
+            wsg::ScopedTempArenaPath temp(99u);
+            check(temp.path != sentinel_path, "temp arena collided");
+            auto trial = wsg::benchmark(temp.path, gpu_disp, 4, -1);
+            check(!trial.infer.ns.empty(), "custom build_calibration_request benchmark failed");
+        }
+        std::ifstream verify_sentinel(sentinel_path, std::ios::binary);
+        std::string content{std::istreambuf_iterator<char>(verify_sentinel), {}};
+        check(content == "LIVE_ARENA_DO_NOT_TOUCH", "calibration corrupted sentinel arena");
+    }
+}
 } // namespace
 
 int main(int argc, char** argv) try {
@@ -397,6 +644,7 @@ int main(int argc, char** argv) try {
     backend_auto_gpu_priority();
     mixed_claims();
     restart_quota();
+    rt_hardening_regressions(argv[1], argv[2], pack_path, dir);
 
     // Device flight fence + EDF ordering + lease reap + claiming pin + quarantine.
     wsg::LockedModel m(pack_path);

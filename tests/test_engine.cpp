@@ -260,6 +260,7 @@ const WsgAccelEngineV2 kEngineTable = {
     engine_reset,
     engine_infer_ns,
     engine_cpu_ns,
+    nullptr,
 };
 
 } // namespace

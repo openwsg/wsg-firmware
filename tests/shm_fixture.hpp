@@ -22,6 +22,7 @@ inline std::unique_ptr<WsgArena> make_arena(ArenaConfig config = {}) {
     h.backend_caps_mask = config.caps;
     for (auto& slot : arena->slots) {
         slot.ctrl.gate = wsg_gate(config.generation, WSG_FREE);
+        slot.ctrl.owner_token = wsg_claim_detail::free_cursor(config.generation);
         slot.ctrl.lease_cursor = wsg_claim_detail::free_cursor(config.generation);
         wsg_mail_init(&slot.mailbox);
     }

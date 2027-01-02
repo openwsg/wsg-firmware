@@ -6,6 +6,7 @@ After=local-fs.target
 Type=exec
 User=openwsg
 Group=openwsg
+UMask=0007
 EnvironmentFile=-/etc/openwsg/acceld.conf
 ExecStartPre=/usr/local/libexec/openwsg-acceld-prepare.sh
 EnvironmentFile=-/run/openwsg/acceld.env

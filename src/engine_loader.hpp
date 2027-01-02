@@ -29,7 +29,8 @@ class DynamicEngineBackend {
         if (!vt) throw std::runtime_error("engine entry returned null vtable");
         if (vt->abi_version != WSG_ACCEL_ENGINE_ABI_VERSION)
             throw std::runtime_error("engine ABI version mismatch");
-        if (vt->struct_size != sizeof(WsgAccelEngineV2))
+        constexpr size_t min_v2_size = offsetof(WsgAccelEngineV2, build_calibration_request);
+        if (vt->struct_size != min_v2_size && vt->struct_size != sizeof(WsgAccelEngineV2))
             throw std::runtime_error("engine struct_size mismatch");
         if (!vt->engine_id || !vt->engine_id[0])
             throw std::runtime_error("engine missing engine_id");
@@ -154,7 +155,20 @@ public:
     bool is_async() const noexcept { return (vt_->capabilities & WSG_ENGINE_CAP_ASYNC_SUBMIT) != 0; }
     uint32_t backend_kind() const noexcept { return vt_->backend_kind; }
     uint32_t shm_backend() const noexcept {
-        return vt_->backend_kind == WSG_ENGINE_BACKEND_CPU ? WSG_CPU : WSG_GPU;
+        if (vt_->backend_kind == WSG_ENGINE_BACKEND_CPU) return WSG_CPU;
+        if (vt_->backend_kind == WSG_ENGINE_BACKEND_ORT)
+            return (vt_->capabilities & WSG_ENGINE_CAP_GPU_DEVICE) ? WSG_GPU : WSG_CPU;
+        return WSG_GPU;
+    }
+    bool has_calibration_builder() const noexcept {
+        return vt_->struct_size >= offsetof(WsgAccelEngineV2, build_calibration_request) +
+                                   sizeof(vt_->build_calibration_request) &&
+               vt_->build_calibration_request != nullptr;
+    }
+    int build_calibration_request(int32_t lane_id, uint32_t hop_index, uint32_t sample_rate,
+                                  uint32_t hop_frames, WsgRequest* out_req) const {
+        if (!has_calibration_builder()) return -1;
+        return vt_->build_calibration_request(inst_, lane_id, hop_index, sample_rate, hop_frames, out_req);
     }
     uint32_t mode_mask() const noexcept { return vt_->mode_mask; }
     uint32_t max_lanes() const noexcept { return vt_->max_lanes; }

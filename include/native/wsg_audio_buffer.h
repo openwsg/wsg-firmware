@@ -24,8 +24,8 @@ enum { WSG_PCM16=3, WSG_FLOAT32=4 };
 /* Raw C processors retain the original host tag. SG17 has been observed
    passing contiguous float32 as tag 1; do not infer non-unit strides. */
 static inline int32_t wsg_sample_format(const WsgAudioBuffer* lane){
-#if defined(__linux__) && (defined(WSG_LINUX_XLMC_EXPERIMENTAL) || defined(WSG_LINUX_XLAV_EXPERIMENTAL) || \
-    (defined(SF_DSP_ONLY) && !defined(SF_PROCESSOR)))
+    if(!lane)return 0;
+#if defined(__linux__) && !defined(SF_PROCESSOR) && !defined(WSG_WINDOWS_V17)
     if(lane->format==1 && lane->stride==1)return WSG_FLOAT32;
 #endif
     return lane->format==WSG_FLOAT32 || lane->format==WSG_PCM16 ? lane->format : 0;

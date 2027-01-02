@@ -10,6 +10,8 @@
 #include <iostream>
 #include <map>
 #include <sched.h>
+#include <sys/prctl.h>
+#include <sys/stat.h>
 #include <system_error>
 
 namespace {
@@ -23,6 +25,13 @@ int number(std::string_view s) {
     if (ec != std::errc{} || p != s.data() + s.size() || n < 0)
         throw std::runtime_error("invalid nonnegative integer");
     return n;
+}
+mode_t parse_arena_mode(std::string_view s) {
+    unsigned m = 0;
+    auto [p, ec] = std::from_chars(s.data(), s.data() + s.size(), m, 8);
+    if (ec != std::errc{} || p != s.data() + s.size() || m > 0777u || (m & 0600u) != 0600u || (m & 0111u) != 0u)
+        throw std::runtime_error("invalid octal --arena-mode (require rw owner, no execute bits)");
+    return mode_t(m);
 }
 std::vector<int> affinity(std::string_view text) {
     std::vector<int> cores;
@@ -53,11 +62,12 @@ struct Config {
 #endif
     std::map<std::string, std::string> args{
         {"--engines", ""}, {"--engine", ""}, {"--engine-sha256", ""}, {"--model", ""},
-        {"--cost-units", "0"}, {"--arena", WSG_DEFAULT_ARENA_PATH},
+        {"--cost-units", "0"}, {"--arena", WSG_DEFAULT_ARENA_PATH}, {"--arena-mode", "0660"},
         {"--quota", "board_quota.json"}, {"--private-key", ""},
         {"--public-key", "board_quota.pub"}, {"--dispatch-cpu", ""}};
     int workers, dispatcher = -1;
     uint32_t cost_units = 0;
+    mode_t arena_mode = 0660;
     std::vector<int> cores;
     Config(int argc, char** argv) {
         const char* count = nullptr;
@@ -82,6 +92,7 @@ struct Config {
         if (has_single && args["--model"].empty())
             throw std::runtime_error("single-engine mode requires --model PATH");
         cost_units = uint32_t(number(args["--cost-units"]));
+        arena_mode = parse_arena_mode(args["--arena-mode"]);
         if (cpus) cores = affinity(cpus);
         workers = count ? number(count) : (cores.empty() ? 4 : int(cores.size()));
         if (!args["--dispatch-cpu"].empty()) dispatcher = number(args["--dispatch-cpu"]);
@@ -151,29 +162,55 @@ uint32_t service_budget(const Config& c, const EngineRegistry& reg, uint32_t man
     return units;
 }
 
-void calibrate(const Config& c, const EngineRegistry& reg, EngineDispatch& primary) {
-    uint32_t cap_units = 0;
-    bool prefix_ok = true;
+void calibrate(const Config& c, const EngineRegistry& reg,
+               const std::vector<std::unique_ptr<EngineDispatch>>& engines,
+               uint32_t manifest_total_units) {
     usleep(20000);
     auto start = mono_ns(), used = reg.total_worker_cpu_ns();
     usleep(500000);
     double idle = 100. * double(reg.total_worker_cpu_ns() - used) / double(mono_ns() - start);
     std::string rows;
-    for (int lanes : {8, 16, 24, 32, 48, 64}) {
-        if (uint32_t(lanes) > primary.max_lanes()) break;
-        auto t = benchmark(c.args.at("--arena"), primary, lanes, c.dispatcher);
-        prefix_ok = prefix_ok && t.passes();
-        if (prefix_ok) cap_units = uint32_t(lanes) * primary.cost_units();
-        if (!rows.empty()) rows += ",";
-        rows += "{\"lanes\":" + std::to_string(lanes) + ",\"cost_units\":" +
-                std::to_string(uint32_t(lanes) * primary.cost_units()) +
-                ",\"rtt_ns\":" + t.rtt.report() + ",\"compute_ns\":" + t.compute.report() +
-                ",\"inference_ns\":" + t.infer.report() + ",\"split_hops\":" + std::to_string(t.split) +
-                ",\"misses\":" + std::to_string(t.misses) +
-                ",\"pass\":" + (t.passes() ? "true" : "false") + "}";
-        std::cerr << c.workers << " workers " << lanes << " A, p999 "
-                  << t.rtt.ns.back() / 1e6 << " ms, misses " << t.misses << '\n';
+    bool all_engines_schedulable = !engines.empty();
+    uint32_t max_passing_units = 0;
+    uint32_t ceiling_units = UINT32_MAX;
+    for (size_t idx = 0; idx < engines.size(); ++idx) {
+        auto& disp = *engines[idx];
+        const bool run_a = (disp.mode_mask() & WSG_ACCEL_MODE_BIT_A) != 0;
+        const char* mode_label = run_a ? "A" : "B";
+        std::vector<int> tiers;
+        for (int lanes : {8, 16, 24, 32, 48, 64}) {
+            if (uint32_t(lanes) <= disp.max_lanes()) tiers.push_back(lanes);
+        }
+        if (tiers.empty() || uint32_t(tiers.back()) < disp.max_lanes()) {
+            if (disp.max_lanes() >= 1u && disp.max_lanes() <= 64u)
+                tiers.push_back(int(disp.max_lanes()));
+        }
+        ScopedTempArenaPath temp_arena{uint32_t(idx)};
+        uint32_t eng_cap = 0;
+        bool eng_prefix_ok = true;
+        for (int lanes : tiers) {
+            auto t = benchmark(temp_arena.path, disp, lanes, c.dispatcher);
+            eng_prefix_ok = eng_prefix_ok && t.passes();
+            if (eng_prefix_ok) eng_cap = uint32_t(lanes) * disp.cost_units();
+            if (!rows.empty()) rows += ",";
+            rows += "{\"engine_index\":" + std::to_string(idx) +
+                    ",\"mode\":\"" + mode_label + "\"" +
+                    ",\"lanes\":" + std::to_string(lanes) + ",\"cost_units\":" +
+                    std::to_string(uint32_t(lanes) * disp.cost_units()) +
+                    ",\"rtt_ns\":" + t.rtt.report() + ",\"compute_ns\":" + t.compute.report() +
+                    ",\"inference_ns\":" + t.infer.report() + ",\"split_hops\":" + std::to_string(t.split) +
+                    ",\"misses\":" + std::to_string(t.misses) +
+                    ",\"pass\":" + (t.passes() ? "true" : "false") + "}";
+            std::cerr << c.workers << " workers engine[" << idx << "] " << lanes << " " << mode_label
+                      << ", p999 " << t.rtt.ns.back() / 1e6 << " ms, misses " << t.misses << '\n';
+        }
+        if (eng_cap == 0) all_engines_schedulable = false;
+        max_passing_units = std::max(max_passing_units, eng_cap);
+        if (!eng_prefix_ok) ceiling_units = std::min(ceiling_units, eng_cap);
     }
+    uint32_t cap_units = all_engines_schedulable ? std::min(max_passing_units, ceiling_units) : 0u;
+    if (manifest_total_units > 0 && manifest_total_units < cap_units)
+        cap_units = manifest_total_units;
     auto payload = c.prefix(reg) + std::to_string(cap_units) +
         ",\"locked_bytes\":" + std::to_string(reg.total_locked_bytes()) +
         ",\"idle_pool_cpu_percent\":" + std::to_string(idle) + ",\"trials\":[" + rows + "]}";
@@ -225,12 +262,13 @@ int main(int argc, char** argv) try {
     if (argc == 1 || std::string_view(argv[1]) == "--help") {
         std::cout << "openwsg-acceld --self-test [--engine SO] | --pack MODEL_DIR STORE | --keygen PRIVATE PUBLIC\n"
                      "  [--calibrate --private-key PEM | --verify] (--engines MANIFEST | --engine SO [--engine-sha256 HEX] --model SHA.wsgm)\n"
-                     "  --quota JSON --public-key PEM [--arena PATH --workers N --cpu-affinity 0,1,...|0xMASK --dispatch-cpu N]\n";
+                     "  --quota JSON --public-key PEM [--arena PATH --arena-mode 0660 --workers N --cpu-affinity 0,1,...|0xMASK --dispatch-cpu N]\n";
         return 0;
     }
     sched_param normal{};
     if (sched_setscheduler(0, SCHED_OTHER, &normal))
         throw std::system_error(errno, std::generic_category(), "SCHED_OTHER");
+    (void)prctl(PR_SET_TIMERSLACK, 1UL, 0UL, 0UL, 0UL);
     Config c(argc, argv);
     const auto manifest = c.build_manifest();
     EngineRegistry reg(manifest, c.workers, c.cores);
@@ -247,10 +285,10 @@ int main(int argc, char** argv) try {
         owned.push_back(std::make_unique<EngineDispatch>(*item.engine, item.max_lanes, item.cost_units));
         backends.push_back(owned.back().get());
     }
-    if (c.calibrate) { calibrate(c, reg, *owned.front()); return 0; }
+    if (c.calibrate) { calibrate(c, reg, owned, manifest.total_cost_units); return 0; }
     signal(SIGINT, stop); signal(SIGTERM, stop);
     pin_dispatcher(c.dispatcher);
-    ArenaOwner arena(c.args.at("--arena"), budget, reg.backend_caps_mask(), uint32_t(reg.count()));
+    ArenaOwner arena(c.args.at("--arena"), budget, reg.backend_caps_mask(), uint32_t(reg.count()), c.arena_mode);
     EdfScheduler scheduler(arena.get(), std::move(backends));
     serve(scheduler, arena.get(), [] { return stopping != 0; });
     return 0;

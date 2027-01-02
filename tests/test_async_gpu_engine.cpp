@@ -35,6 +35,7 @@ struct AsyncGpuInstance {
         bool in_flight = false;
         uint64_t tag = 0;
         int32_t lane = 0;
+        uint32_t status = WSG_REPLY_OK;
         uint64_t ready_ns = 0;
         uint64_t compute_ns = 0;
     };
@@ -53,13 +54,17 @@ struct AsyncGpuInstance {
                 if (!flights[k].in_flight) { free_idx = k; break; }
             }
             if (free_idx < 0) return -1;
+            uint32_t status = WSG_REPLY_OK;
+            bool hang_flight = false;
             if (j.mode == WSG_MODE_B) {
                 if (!j.mode_b_in || !j.mode_b_out || !j.hop_frames) return -1;
+                if (j.mode_b_in[0] == -777.0f) status = WSG_REPLY_ERROR;
+                else if (j.mode_b_in[0] == -999.0f) hang_flight = true;
                 for (uint32_t s = 0; s < j.hop_frames; ++s)
                     j.mode_b_out[s] = scale * sanitize_sample(j.mode_b_in[s]);
             } else if (j.mode == WSG_MODE_A) {
                 if (!j.mode_a_in || !j.mode_a_out) return -1;
-                const uint32_t bytes = j.mode_a_in->payload_bytes <= WSG_REP_MAX_BYTES
+                const uint32_t bytes = j.mode_a_in->payload_bytes <= WSG_REQ_MAX_BYTES
                                        ? j.mode_a_in->payload_bytes : 0u;
                 if (bytes) std::memcpy(j.mode_a_out->payload, j.mode_a_in->payload, bytes);
                 j.mode_a_out->payload_bytes = bytes;
@@ -71,8 +76,9 @@ struct AsyncGpuInstance {
             f.in_flight = true;
             f.tag = j.job_tag;
             f.lane = j.lane_id;
+            f.status = status;
             f.compute_ns = now_ns() - start;
-            f.ready_ns = start + latency_ns;
+            f.ready_ns = hang_flight ? UINT64_MAX : (start + latency_ns);
         }
         last_ns = now_ns() - start;
         return 0;
@@ -85,7 +91,7 @@ struct AsyncGpuInstance {
         for (int k = 0; k < WSG_SLOTS && emitted < max_out; ++k) {
             auto& f = flights[k];
             if (!f.in_flight || now < f.ready_ns) continue;
-            out[emitted++] = {f.tag, f.lane, WSG_REPLY_OK, f.compute_ns};
+            out[emitted++] = {f.tag, f.lane, f.status, f.compute_ns};
             f.in_flight = false;
         }
         return emitted;
@@ -123,6 +129,16 @@ int32_t gpu_poll(void* p, WsgBatchCompletion* out, int32_t max_out) {
 void gpu_reset(void*, int32_t) {}
 uint64_t gpu_infer_ns(const void* p) { return static_cast<const AsyncGpuInstance*>(p)->last_ns; }
 uint64_t gpu_cpu_ns(const void*) { return 0; }
+int gpu_build_calibration_request(void*, int32_t lane_id, uint32_t hop_index,
+                                  uint32_t sample_rate, uint32_t hop_frames, WsgRequest* out_req) {
+    if (!out_req || !hop_frames) return -1;
+    constexpr uint32_t kCustomBytes = 1552u;
+    std::memset(out_req->payload, 0, kCustomBytes);
+    const uint32_t tag[4] = {uint32_t(lane_id), hop_index, sample_rate, hop_frames};
+    std::memcpy(out_req->payload, tag, sizeof(tag));
+    out_req->payload_bytes = kCustomBytes;
+    return 0;
+}
 
 const WsgAccelEngineV2 kAsyncGpuEngine = {
     WSG_ACCEL_ENGINE_ABI_VERSION,
@@ -145,6 +161,7 @@ const WsgAccelEngineV2 kAsyncGpuEngine = {
     gpu_reset,
     gpu_infer_ns,
     gpu_cpu_ns,
+    gpu_build_calibration_request,
 };
 
 } // namespace

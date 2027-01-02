@@ -31,6 +31,12 @@ enum WsgState { WSG_FREE=0, WSG_CLAIMING=1, WSG_REQUESTED=2, WSG_RESERVED=3,
                 WSG_REJECTED=4, WSG_ACTIVE=5, WSG_SUSPENDED=6, WSG_REVOKING=7 };
 enum WsgMode { WSG_MODE_A=3, WSG_MODE_B=4 };
 enum WsgBackend { WSG_BACKEND_AUTO=0, WSG_CPU=1, WSG_GPU=2 };
+#define WSG_BACKEND_CAP_BIT(b) \
+    ((uint32_t)(b) == (uint32_t)WSG_CPU ? UINT32_C(1) : \
+    ((uint32_t)(b) == (uint32_t)WSG_GPU ? UINT32_C(2) : UINT32_C(0)))
+#define WSG_FREE_CURSOR_TAG (UINT64_C(0xf1) << 56)
+#define WSG_OWNER_TOKEN_TAG (UINT64_C(0xc1) << 56)
+#define WSG_OWNER_PID_MASK  ((UINT64_C(1) << 24) - 1u)
 enum WsgReject { WSG_OK=0, WSG_NO_QUOTA=1, WSG_NO_BACKEND=2, WSG_NO_ENGINE=3, WSG_BAD_SPEC=4 };
 enum WsgReplyStatus { WSG_REPLY_OK=0, WSG_REPLY_ERROR=1, WSG_REPLY_INVALID=2 };
 
@@ -54,7 +60,8 @@ typedef struct {
     uint64_t expired;
     uint32_t sample_rate, channels, hop_frames, delay_frames;
     uint32_t engine_slot, reserved_u32;
-    uint64_t reserved[3];
+    uint64_t owner_token;
+    uint64_t reserved[2];
 } WsgControl;
 typedef struct {
     uint32_t mode, backend;
@@ -84,6 +91,7 @@ typedef struct {
 typedef struct {
     WSG_ALIGN uint64_t in_cursor; /* client publishes input, earliest retained wet and deadlines */
     uint64_t read_cursor, deadline_ns, hop_deadlines[16];
+    uint64_t segment_gen; /* client bumps on discontinuous waveform segments to reset lane state */
     WSG_ALIGN uint64_t consumed_cursor; /* daemon publishes processed, then wet-ready */
     uint64_t wet_cursor;
     WSG_ALIGN float in_ring[WSG_RING];
@@ -121,6 +129,7 @@ WSG_AT(WsgControl,engine_id_hash,48); WSG_AT(WsgControl,model_sha256_prefix,56);
 WSG_AT(WsgControl,completed,64); WSG_AT(WsgControl,expired,72);
 WSG_AT(WsgControl,sample_rate,80); WSG_AT(WsgControl,channels,84);
 WSG_AT(WsgControl,hop_frames,88); WSG_AT(WsgControl,delay_frames,92); WSG_AT(WsgControl,engine_slot,96);
+WSG_AT(WsgControl,owner_token,104);
 WSG_SIZE(WsgRequest,4160); WSG_AT(WsgRequest,seq,0); WSG_AT(WsgRequest,deadline_ns,8);
 WSG_AT(WsgRequest,sample_rate,16); WSG_AT(WsgRequest,channels,20); WSG_AT(WsgRequest,hop_frames,24);
 WSG_AT(WsgRequest,payload_bytes,28); WSG_AT(WsgRequest,flags,32); WSG_AT(WsgRequest,payload,64);
@@ -131,7 +140,8 @@ WSG_SIZE(WsgMailbox,61888); WSG_AT(WsgMailbox,req_front,0); WSG_AT(WsgMailbox,re
 WSG_AT(WsgMailbox,req_middle,8); WSG_AT(WsgMailbox,rep_front,12); WSG_AT(WsgMailbox,rep_back,16);
 WSG_AT(WsgMailbox,rep_middle,20); WSG_AT(WsgMailbox,requests,64); WSG_AT(WsgMailbox,replies,12544);
 WSG_SIZE(WsgStream,16640); WSG_AT(WsgStream,in_cursor,0); WSG_AT(WsgStream,read_cursor,8);
-WSG_AT(WsgStream,deadline_ns,16); WSG_AT(WsgStream,hop_deadlines,24); WSG_AT(WsgStream,consumed_cursor,192);
+WSG_AT(WsgStream,deadline_ns,16); WSG_AT(WsgStream,hop_deadlines,24); WSG_AT(WsgStream,segment_gen,152);
+WSG_AT(WsgStream,consumed_cursor,192);
 WSG_AT(WsgStream,wet_cursor,200); WSG_AT(WsgStream,in_ring,256); WSG_AT(WsgStream,wet_ring,8448);
 WSG_SIZE(WsgSlot,81920); WSG_AT(WsgSlot,ctrl,0); WSG_AT(WsgSlot,mailbox,128);
 WSG_AT(WsgSlot,stream,62016); WSG_AT(WsgSlot,page_padding,78656);
@@ -228,13 +238,76 @@ static inline bool wsg_enter(WsgArena *a,int i,uint64_t sid,uint64_t gen,uint64_
     wsg_leave(s);
     return false;
 }
-static inline bool wsg_claim_spec(WsgArena *a,int i,const WsgSlotSpec *spec,
-                                  uint64_t epoch,uint64_t sid,uint64_t *generation) {
+static inline uint64_t wsg_free_cursor(uint64_t generation) {
+    return WSG_FREE_CURSOR_TAG | (generation & ((UINT64_C(1) << 56) - 1u));
+}
+static inline bool wsg_is_owner_token(uint64_t token) {
+    return (token >> 56) == UINT64_C(0xc1) && (token & WSG_OWNER_PID_MASK) != 0u;
+}
+static inline uint64_t wsg_make_owner_token(uint32_t pidns_ino, uint32_t pid) {
+    if (!pid || pid > WSG_OWNER_PID_MASK || !pidns_ino) return 0u;
+    return WSG_OWNER_TOKEN_TAG | ((uint64_t)pidns_ino << 24) | (uint64_t)pid;
+}
+#if defined(__linux__) && defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+static inline uint64_t wsg_probe_owner_token_for_pid(int64_t pid) {
+    uint64_t kstat[18];
+    int64_t rc;
+    const char *ns_path = "/proc/self/ns/pid";
+    if (pid <= 0 || (uint64_t)pid > WSG_OWNER_PID_MASK) return 0u;
+    memset(kstat, 0, sizeof(kstat));
+    __asm__ volatile ("syscall"
+                      : "=a"(rc)
+                      : "0"(4L), "D"(ns_path), "S"(kstat)
+                      : "rcx", "r11", "memory");
+    if (rc != 0 || !kstat[1] || kstat[1] > UINT32_MAX) return 0u;
+    return wsg_make_owner_token((uint32_t)kstat[1], (uint32_t)pid);
+}
+static inline uint64_t wsg_probe_owner_token(void) {
+    int64_t pid = 0;
+    __asm__ volatile ("syscall" : "=a"(pid) : "0"(39L) : "rcx", "r11", "memory");
+    return wsg_probe_owner_token_for_pid(pid);
+}
+static uint64_t wsg_cached_owner_token_;
+__attribute__((constructor)) static void wsg_init_cached_owner_token_(void) {
+    wsg_cached_owner_token_ = wsg_probe_owner_token();
+}
+static inline uint64_t wsg_default_owner_token(void) {
+    return __atomic_load_n(&wsg_cached_owner_token_, __ATOMIC_RELAXED);
+}
+#else
+static inline uint64_t wsg_probe_owner_token_for_pid(int64_t pid) { (void)pid; return 0u; }
+static inline uint64_t wsg_probe_owner_token(void) { return 0u; }
+static inline uint64_t wsg_default_owner_token(void) { return 0u; }
+#endif
+
+static inline bool wsg_claim_spec_ex(WsgArena *a,int i,const WsgSlotSpec *spec,
+                                     uint64_t owner_token,bool keep_owner_cursor,
+                                     uint64_t epoch,uint64_t sid,uint64_t *generation) {
     if (!a || !spec || (unsigned)i>=WSG_SLOTS || !sid || !epoch || !wsg_compatible(&a->header)) return false;
     WsgControl *c=&a->slots[i].ctrl;
-    uint64_t g=wsg_load(&c->gate), claim=g|WSG_CLAIMING|WSG_PIN;
-    if (!g || (g&(WSG_PIN|WSG_STATE_MASK)) || !wsg_load(&a->header.heartbeat_mono_ns) ||
-        wsg_load(&a->header.session_id)!=sid || !wsg_gate_cas(c,g,claim)) return false;
+    uint64_t g=wsg_load(&c->gate);
+    uint64_t gen=g>>WSG_GEN_SHIFT;
+    uint64_t free_tok=wsg_free_cursor(gen);
+    if (!gen || (g&(WSG_PIN|WSG_STATE_MASK)) || !wsg_load(&a->header.heartbeat_mono_ns) ||
+        wsg_load(&a->header.session_id)!=sid) return false;
+    if (wsg_is_owner_token(owner_token) &&
+        (wsg_load(&c->owner_token)==free_tok || wsg_load(&c->lease_cursor)==free_tok)) {
+        uint64_t claiming=wsg_gate(gen,WSG_CLAIMING);
+        uint64_t exp_tok=free_tok, exp_cur=free_tok;
+        if (!wsg_gate_cas(c,g,claiming)) return false;
+        if (wsg_load(&c->owner_token)==free_tok &&
+            !__atomic_compare_exchange_n(&c->owner_token,&exp_tok,owner_token,false,
+                                         __ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE)) return false;
+        if (wsg_load(&c->lease_cursor)==free_tok &&
+            !__atomic_compare_exchange_n(&c->lease_cursor,&exp_cur,owner_token,false,
+                                         __ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE)) return false;
+        if (!wsg_gate_cas(c,claiming,claiming|WSG_PIN)) return false;
+        if (!wsg_is_owner_token(wsg_load(&c->owner_token))) wsg_store(&c->owner_token,owner_token);
+    } else {
+        if (!wsg_gate_cas(c,g,g|WSG_CLAIMING|WSG_PIN)) return false;
+        if (wsg_is_owner_token(owner_token)) wsg_store(&c->owner_token,owner_token);
+    }
+    uint64_t claim=wsg_gate(gen,WSG_CLAIMING)|WSG_PIN;
     wsg_store(&c->session_id,sid);
     wsg_store(&c->binding_epoch,epoch);
     c->mode=spec->mode; c->backend=spec->backend; c->reject_reason=WSG_OK; c->cost_units=0;
@@ -242,16 +315,21 @@ static inline bool wsg_claim_spec(WsgArena *a,int i,const WsgSlotSpec *spec,
     c->sample_rate=spec->sample_rate; c->channels=spec->channels;
     c->hop_frames=spec->hop_frames; c->delay_frames=spec->delay_frames;
     c->engine_slot=0;
-    wsg_store(&c->lease_cursor,1);
+    wsg_store(&c->lease_cursor,(keep_owner_cursor && wsg_is_owner_token(owner_token)) ? owner_token : UINT64_C(1));
     if (!wsg_load(&a->header.heartbeat_mono_ns) || wsg_load(&a->header.session_id)!=sid ||
-        !wsg_gate_cas(c,claim,g|WSG_REQUESTED)) {
-        (void)wsg_gate_cas(c,claim,g|WSG_REVOKING|WSG_PIN);
-        wsg_leave(&a->slots[i]);
+        !wsg_gate_cas(c,claim,wsg_gate(gen,WSG_REQUESTED))) {
+        uint64_t revoked=wsg_gate(gen,WSG_REVOKING);
+        if (!wsg_gate_cas(c,claim,revoked))
+            (void)wsg_gate_cas(c,revoked|WSG_PIN,revoked);
         return false;
     }
-    if (generation) *generation=g>>WSG_GEN_SHIFT;
+    if (generation) *generation=gen;
     __atomic_fetch_add(&a->header.reserve_doorbell,1,__ATOMIC_RELEASE);
     return true;
+}
+static inline bool wsg_claim_spec(WsgArena *a,int i,const WsgSlotSpec *spec,
+                                  uint64_t epoch,uint64_t sid,uint64_t *generation) {
+    return wsg_claim_spec_ex(a,i,spec,wsg_default_owner_token(),false,epoch,sid,generation);
 }
 static inline bool wsg_claim_handle(WsgArena *a,int i,uint32_t mode,uint32_t backend,
                                     uint64_t epoch,uint64_t sid,uint64_t *generation) {
@@ -259,6 +337,8 @@ static inline bool wsg_claim_handle(WsgArena *a,int i,uint32_t mode,uint32_t bac
     memset(&spec, 0, sizeof spec);
     spec.mode = mode; spec.backend = backend;
     spec.sample_rate = 48000u; spec.channels = 1u;
+    spec.hop_frames = (mode == WSG_MODE_B) ? 192u : 0u;
+    spec.delay_frames = (mode == WSG_MODE_B) ? 512u : 0u;
     return wsg_claim_spec(a,i,&spec,epoch,sid,generation);
 }
 static inline bool wsg_claim_session(WsgArena *a,int i,uint32_t mode,uint32_t backend,

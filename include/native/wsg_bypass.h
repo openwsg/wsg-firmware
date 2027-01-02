@@ -75,6 +75,24 @@ static inline float wsg_bypass_sanitize_finite(float v) {
  * Valid only while service is online, session/owner matches, at least one valid reply
  * has armed this session, and request-to-reply hop lag has not exceeded max_hop_age.
  * A false result triggers the selected policy (legacy default: bypass). */
+static inline int wsg_coeff_is_fresh64(int service_online,
+                                       int armed,
+                                       uint64_t current_session_id,
+                                       uint64_t reply_session_id,
+                                       uint64_t current_req_seq,
+                                       uint64_t last_reply_seq,
+                                       uint64_t max_hop_age) {
+    uint64_t age;
+    if (!service_online || !armed || current_session_id == 0u) {
+        return 0;
+    }
+    if (reply_session_id != current_session_id) {
+        return 0;
+    }
+    age = current_req_seq - last_reply_seq - (uint64_t)(current_req_seq == 0u ? 0u : 0u);
+    return (age <= max_hop_age) ? 1 : 0;
+}
+
 static inline int wsg_coeff_is_fresh(int service_online,
                                      int armed,
                                      uint32_t current_session_id,
@@ -129,7 +147,7 @@ static inline WsgBypassReason wsg_bypass_select_frame(uint32_t main_channels,
         return user_bypass ? WSG_BYPASS_USER : WSG_BYPASS_COMPUTE_UNAVAILABLE;
     }
     for (c = 0u; c < main_channels; ++c) {
-        out[c] = wet[c];
+        out[c] = wsg_bypass_sanitize_finite(wet[c]);
     }
     return WSG_BYPASS_NONE;
 }
@@ -198,15 +216,20 @@ static inline WsgBypassReason wsg_bypass_passthrough_d0_buffers(const WsgAudioBu
     if (!in || !out || main_channels == 0u || main_channels > WSG_BYPASS_MAX_MAIN_CHANNELS) {
         return WSG_BYPASS_COMPUTE_UNAVAILABLE;
     }
+    for (c = 0u; c < main_channels; ++c) {
+        if (frames > 0u && (!wsg_lane_valid(in + c, frames) || !wsg_lane_valid(out + c, frames))) {
+            return WSG_BYPASS_COMPUTE_UNAVAILABLE;
+        }
+    }
     for (i = 0u; i < frames; ++i) {
         float dry[WSG_BYPASS_MAX_MAIN_CHANNELS];
         float dst[WSG_BYPASS_MAX_MAIN_CHANNELS];
         for (c = 0u; c < main_channels; ++c) {
-            dry[c] = wsg_load_sample(in + c, (int)i);
+            dry[c] = wsg_load_sample(in + c, i);
         }
         reason = wsg_bypass_select_frame(main_channels, muted, user_bypass, 0, dry, NULL, dst);
         for (c = 0u; c < main_channels; ++c) {
-            wsg_store_sample(out + c, (int)i, dst[c]);
+            wsg_store_sample(out + c, i, dst[c]);
         }
     }
     return reason;
@@ -230,9 +253,9 @@ typedef enum WsgFaultAction {
 typedef struct WsgFaultController {
     WsgFaultPolicy policy;
     uint32_t sample_rate;
-    uint32_t binding_epoch;
-    uint32_t session_id;
-    uint32_t locked_session_id;
+    uint64_t binding_epoch;
+    uint64_t session_id;
+    uint64_t locked_session_id;
     uint32_t armed;
     uint32_t flap_locked;
     uint32_t valid_hops;       /* consecutive, saturates at two */
@@ -252,6 +275,25 @@ static inline int wsg_fault_controller_init(WsgFaultController *ctrl,
     return 1;
 }
 
+static inline int wsg_fault_controller_set_rate(WsgFaultController *ctrl,
+                                                uint32_t sample_rate) {
+    if (!ctrl || !sample_rate) return 0;
+    if (ctrl->sample_rate != sample_rate) {
+        ctrl->sample_rate = sample_rate;
+        ctrl->fault_count = 0u;
+        ctrl->valid_hops = 0u;
+    }
+    return 1;
+}
+
+static inline int wsg_session_is_stale_(uint64_t prev, uint64_t next) {
+    if (!prev || next == prev) return 0;
+    if (prev <= UINT32_MAX && next <= UINT32_MAX) {
+        return ((uint32_t)((uint32_t)next - (uint32_t)prev) >= 0x80000000u) ? 1 : 0;
+    }
+    return ((uint64_t)(next - prev) >= (UINT64_C(1) << 63)) ? 1 : 0;
+}
+
 /* Call exactly once per expected result hop, including missing hops, with
  * the local audio sample cursor (not ms or a block count). Pause observations
  * during deliberate suspension. binding_epoch is the current host binding,
@@ -259,23 +301,26 @@ static inline int wsg_fault_controller_init(WsgFaultController *ctrl,
  * for this hop, never just a repeated poll of the previous reply. For T3,
  * commit the first such bank before rendering; never overwrite a held bank
  * while the action is HOLD_WET. Manual controls are applied downstream. */
-static inline WsgFaultAction wsg_fault_controller_hop(WsgFaultController *ctrl,
-                                                      uint32_t binding_epoch,
-                                                      uint32_t session_id,
-                                                      uint64_t sample_index,
-                                                      int valid) {
-    if (!ctrl || !ctrl->sample_rate) return WSG_FAULT_ACTION_BYPASS_DRY;
+static inline WsgFaultAction wsg_fault_controller_hop_at_rate(WsgFaultController *ctrl,
+                                                              uint32_t sample_rate,
+                                                              uint64_t binding_epoch,
+                                                              uint64_t session_id,
+                                                              uint64_t sample_index,
+                                                              int valid) {
+    if (!ctrl || !sample_rate) return WSG_FAULT_ACTION_BYPASS_DRY;
     if (ctrl->binding_epoch != binding_epoch) {
-        wsg_fault_controller_init(ctrl, ctrl->policy, ctrl->sample_rate);
+        wsg_fault_controller_init(ctrl, ctrl->policy, sample_rate);
         ctrl->binding_epoch = binding_epoch;
+    } else if (ctrl->sample_rate != sample_rate) {
+        wsg_fault_controller_set_rate(ctrl, sample_rate);
     }
 
-    /* Zero denotes disconnection. Use serial arithmetic for a wrapping
-     * nonzero session counter; a stale/zero ID cannot unlock or rebind. */
+    /* Zero denotes disconnection. Support full 64-bit Pure-SHM v3 session IDs
+     * (including low-32-bit zero values) as well as 32-bit wrapping counters. */
     if (!session_id) {
         valid = 0;
     } else if (session_id != ctrl->session_id) {
-        if (ctrl->session_id && session_id - ctrl->session_id >= 0x80000000u) {
+        if (wsg_session_is_stale_(ctrl->session_id, session_id)) {
             valid = 0;
         } else {
             ctrl->session_id = session_id;
@@ -320,6 +365,16 @@ static inline WsgFaultAction wsg_fault_controller_hop(WsgFaultController *ctrl,
         return WSG_FAULT_ACTION_HOLD_WET;
     }
     return WSG_FAULT_ACTION_BYPASS_DRY;
+}
+
+static inline WsgFaultAction wsg_fault_controller_hop(WsgFaultController *ctrl,
+                                                      uint64_t binding_epoch,
+                                                      uint64_t session_id,
+                                                      uint64_t sample_index,
+                                                      int valid) {
+    if (!ctrl || !ctrl->sample_rate) return WSG_FAULT_ACTION_BYPASS_DRY;
+    return wsg_fault_controller_hop_at_rate(ctrl, ctrl->sample_rate, binding_epoch,
+                                            session_id, sample_index, valid);
 }
 
 /* One clock for both channels. Interpolate towards (wet,dry) = (1,0),
@@ -407,6 +462,37 @@ static inline uint32_t wsg_bypass_line_tail_margin(const WsgBypassLine *line) {
     return line && line->delay_samples ? line->ramp.xfade_frames : 0u;
 }
 
+static inline int wsg_bypass_line_reconfigure(WsgBypassLine *line,
+                                              uint32_t delay_samples,
+                                              float *ring_storage,
+                                              uint32_t ring_frames_cap,
+                                              uint32_t xfade_frames) {
+    if (!line || line->main_channels == 0u || line->main_channels > WSG_BYPASS_MAX_MAIN_CHANNELS) {
+        return 0;
+    }
+    if (delay_samples > 0u) {
+        if (!ring_storage || ring_frames_cap <= delay_samples ||
+            (ring_frames_cap & (ring_frames_cap - 1u)) != 0u) {
+            return 0;
+        }
+        memset(ring_storage, 0,
+               (size_t)line->main_channels * (size_t)ring_frames_cap * sizeof(float));
+    }
+    line->ring_storage = (delay_samples > 0u) ? ring_storage : NULL;
+    line->ring_frames_cap = (delay_samples > 0u) ? ring_frames_cap : 0u;
+    line->ring_mask = (delay_samples > 0u) ? (ring_frames_cap - 1u) : 0u;
+    line->delay_samples = delay_samples;
+    line->cursor = 0u;
+    line->last_reason = WSG_BYPASS_NONE;
+    {
+        const int hard = line->ramp.hard_mute;
+        memset(&line->ramp, 0, sizeof(line->ramp));
+        line->ramp.xfade_frames = xfade_frames;
+        line->ramp.hard_mute = hard;
+    }
+    return 1;
+}
+
 static inline void wsg_bypass_line_reset(WsgBypassLine *line) {
     if (!line) return;
     if (line->delay_samples > 0u && line->ring_storage) {
@@ -446,10 +532,11 @@ static inline void wsg_bypass_ramp_mix(WsgBypassLine *line, WsgBypassReason reas
          * fictitious wet frame, and never leak audio through a hard mute. */
         r->remaining = 0u;
     } else if (!wet && r->wet_gain > 0.0f) {
-        /* No committed tail: de-click from the last OUTPUT to the target.
-         * No invalid candidate, old waveform block or extra latency. */
+        /* No committed wet tail: preserve live phase-aligned dry_gain uninterrupted
+         * and decay only the previous wet/residual contribution towards 0. */
         for (c = 0u; c < line->main_channels; ++c) r->residual[c] = r->previous[c];
-        r->start_wet = r->start_dry = 0.0f;
+        r->start_wet = 0.0f;
+        r->start_dry = r->dry_gain;
         /* A truncated tail does not move an existing fade's deadline. */
         if (changed) r->remaining = r->xfade_frames;
         r->duration = r->remaining;
@@ -473,9 +560,9 @@ static inline void wsg_bypass_ramp_mix(WsgBypassLine *line, WsgBypassReason reas
     }
     for (c = 0u; c < line->main_channels; ++c) {
         const float y = wet && r->wet_gain > 0.0f ? wsg_bypass_sanitize_finite(wet[c]) : 0.0f;
-        out[c] = wsg_bypass_sanitize_finite(r->wet_gain * y + r->dry_gain * dry[c] +
-                                            left * r->residual[c]);
-        r->previous[c] = out[c];
+        const float wet_part = wsg_bypass_sanitize_finite(r->wet_gain * y + left * r->residual[c]);
+        out[c] = wsg_bypass_sanitize_finite(wet_part + r->dry_gain * dry[c]);
+        r->previous[c] = wet_part;
     }
 }
 

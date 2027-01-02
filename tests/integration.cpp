@@ -161,6 +161,7 @@ struct Service {
             check(!daemon.finished(), "daemon exited before startup");
             return !stat(path, &st) && st.st_size == sizeof(WsgArena);
         }, "daemon did not create arena");
+        check((st.st_mode & 0777) == 0660, "arena default mode is not 0660");
         inode = st.st_ino;
         const int fd = open(path, O_RDWR | O_CLOEXEC);
         check(fd >= 0, "arena open");
@@ -277,9 +278,8 @@ void host(WsgArena* arena, Score& score) {
     lanes[0]->suspend(true);
     lanes[1]->suspend(true, RtClient::Pause::Bypass);
     extra.tick(now());
-    poll_host(16, [&] { return extra.index >= 0 &&
-        wsg_state(&arena->slots[extra.index].ctrl) == WSG_REJECTED; });
-    if (arena->slots[extra.index].ctrl.reject_reason != WSG_NO_QUOTA) _exit(17);
+    poll_host(16, [&] { extra.tick(now()); return extra.rejected(); });
+    if (extra.reject_reason() != WSG_NO_QUOTA || extra.index >= 0) _exit(17);
     extra.release();
     const auto start = now();
     do {
@@ -385,6 +385,71 @@ void run_host(Service& svc, Score& score) {
     }, "RT process timed out", 15 * second);
     check(restarted && score.accepted == 64 * rounds, "incomplete host test");
     svc.check_inode();
+    svc.drain();
+}
+
+void crashed_active_pin(Service& svc) {
+    auto& a = *svc.arena;
+    auto& h = a.header;
+    const auto reaped_before = wsg_load(&h.reaped);
+    const auto sid = wsg_load(&h.session_id);
+    const uint64_t g0 = wsg_generation(&a.slots[0].ctrl);
+    const uint64_t g1 = wsg_generation(&a.slots[1].ctrl);
+    Process victims[2];
+    const auto start = now();
+
+    // Victim 0: RtClient activates slot 0, pins WSG_ACTIVE | WSG_PIN, then crashes via SIGKILL.
+    victims[0].start([&] {
+        RtClient c(&a);
+        poll_host(50, [&] { c.tick(now()); return c.ready(); });
+        if (c.index != 0) _exit(51);
+        if (!wsg_enter(&a, 0, c.session, c.generation, c.epoch)) _exit(52);
+        raise(SIGSTOP);
+    });
+    victims[0].wait(SIGSTOP);
+
+    // Victim 1: Pure C ABI wsg_claim_spec_ex (with keep_owner_cursor=false so lease_cursor=5)
+    // activates slot 1, pins WSG_ACTIVE | WSG_PIN, then crashes via SIGKILL.
+    victims[1].start([&] {
+        WsgSlotSpec sp{};
+        sp.mode = WSG_MODE_A;
+        sp.backend = WSG_CPU;
+        sp.sample_rate = 48000u;
+        sp.channels = 1u;
+        sp.hop_frames = kHop;
+        uint64_t gen = 0;
+        const uint64_t tok = wsg_probe_owner_token();
+        if (!tok || !wsg_claim_spec_ex(&a, 1, &sp, tok, false, 99u, sid, &gen)) _exit(53);
+        poll_host(54, [&] { return wsg_state(&a.slots[1].ctrl) == WSG_RESERVED; });
+        if (!wsg_enter(&a, 1, sid, gen, 99u)) _exit(55);
+        if (!wsg_move(&a.slots[1].ctrl, WSG_RESERVED, WSG_ACTIVE)) _exit(56);
+        wsg_store(&a.slots[1].ctrl.lease_cursor, 5u);
+        raise(SIGSTOP);
+    });
+    victims[1].wait(SIGSTOP);
+
+    check(wsg_state(&a.slots[0].ctrl) == WSG_ACTIVE && (wsg_load(&a.slots[0].ctrl.gate) & WSG_PIN) &&
+          wsg_state(&a.slots[1].ctrl) == WSG_ACTIVE && (wsg_load(&a.slots[1].ctrl.gate) & WSG_PIN) &&
+          wsg_load(&h.reserved_slots) == 2u && wsg_load(&h.used_cost_units) == 2u,
+          "victims not pinned in WSG_ACTIVE");
+
+    for (auto& v : victims) {
+        v.signal(SIGKILL);
+        v.wait(SIGKILL);
+    }
+
+    await([&] {
+        return wsg_state(&a.slots[0].ctrl) == WSG_FREE &&
+               wsg_state(&a.slots[1].ctrl) == WSG_FREE &&
+               wsg_load(&h.reserved_slots) == 0u &&
+               wsg_load(&h.used_cost_units) == 0u;
+    }, "crashed WSG_ACTIVE|WSG_PIN leaked slot or quota");
+
+    check(now() - start >= WSG_LEASE_NS &&
+          wsg_load(&h.reaped) >= reaped_before + 2 &&
+          wsg_generation(&a.slots[0].ctrl) == g0 + 1 &&
+          wsg_generation(&a.slots[1].ctrl) == g1 + 1,
+          "crashed pin reclamation bypassed lease or generation increment");
     svc.drain();
 }
 
@@ -523,6 +588,7 @@ int main(int argc, char** argv) try {
     check(page != MAP_FAILED, "test scoreboard");
     auto& score = *new(page) Score{};
     run_host(svc, score);
+    crashed_active_pin(svc);
     abandoned_claims(svc);
     auto lease = fence(svc, false);
     fence(svc, true);

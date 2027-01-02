@@ -157,6 +157,7 @@ struct LoadedEngine {
     std::unique_ptr<DynamicEngineBackend> engine;
     uint32_t cost_units = 1;
     uint32_t max_lanes = 64;
+    std::vector<int> assigned_cpus;
 };
 
 class EngineRegistry {
@@ -172,14 +173,24 @@ public:
         std::set<std::tuple<uint64_t, uint64_t, uint32_t>> unique_ids;
         std::vector<std::string> rows;
         items_.reserve(manifest.engines.size());
+        size_t cpu_cursor = 0;
 
         for (const auto& entry : manifest.engines) {
             auto mod = std::make_unique<LockedModel>(entry.model_path);
             if (!entry.model_sha256.empty() && mod->sha256() != entry.model_sha256)
                 throw std::runtime_error("model SHA-256 mismatch for " + entry.model_path);
             const int w = entry.workers ? int(entry.workers) : default_workers;
+            if (w < 1 || w > 8)
+                throw std::runtime_error("engine workers out of range (1..8)");
             std::vector<int> cpus;
-            if (!default_cpus.empty() && int(default_cpus.size()) == w) cpus = default_cpus;
+            if (!default_cpus.empty()) {
+                if (w > int(default_cpus.size()))
+                    throw std::runtime_error("engine workers exceed available CPU affinity cores");
+                cpus.reserve(size_t(w));
+                for (int k = 0; k < w; ++k)
+                    cpus.push_back(default_cpus[(cpu_cursor + size_t(k)) % default_cpus.size()]);
+                cpu_cursor = (cpu_cursor + size_t(w)) % default_cpus.size();
+            }
             auto eng = std::make_unique<DynamicEngineBackend>(
                 entry.engine_path, entry.engine_sha256, mod->view(), w, cpus,
                 entry.max_lanes, entry.device_index);
@@ -198,7 +209,7 @@ public:
                            "|" + std::to_string(eng->backend_kind()) + "|" + std::to_string(units) +
                            "|" + std::to_string(lanes));
             total_locked_bytes_ += mod->locked_bytes();
-            items_.push_back(LoadedEngine{std::move(mod), std::move(eng), units, lanes});
+            items_.push_back(LoadedEngine{std::move(mod), std::move(eng), units, lanes, std::move(cpus)});
         }
         std::sort(rows.begin(), rows.end());
         std::string canonical;
@@ -213,7 +224,7 @@ public:
     size_t total_locked_bytes() const noexcept { return total_locked_bytes_; }
     uint32_t backend_caps_mask() const noexcept {
         uint32_t mask = 0;
-        for (const auto& it : items_) mask |= it.engine->shm_backend();
+        for (const auto& it : items_) mask |= WSG_BACKEND_CAP_BIT(it.engine->shm_backend());
         return mask;
     }
     uint64_t total_worker_cpu_ns() const noexcept {

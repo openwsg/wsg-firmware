@@ -88,6 +88,8 @@ public:
                wsg_state(&arena_->slots[index].ctrl) == WSG_ACTIVE;
     }
     bool locked() const noexcept { return locked_; }
+    bool rejected() const noexcept { return rejected_; }
+    uint32_t reject_reason() const noexcept { return reject_reason_; }
     bool armed() const noexcept { return armed_; }
     bool held() const noexcept { return armed_ && !paused_ && (fault_ || !ready()); }
     bool dry() const noexcept {
@@ -137,7 +139,8 @@ public:
         if (!tried_) {
             if (restarting_ && (beat - since < WSG_HEALTH_NS || now_ns < since ||
                                 now_ns - since < WSG_HEALTH_NS)) return;
-            locked_ = outage_ = false;
+            locked_ = outage_ = rejected_ = false;
+            reject_reason_ = WSG_OK;
             timeout_count_ = 0;
             tried_ = true;
             epoch = wsg_claim_detail::allocate_epoch(pid_, next_epoch_);
@@ -164,6 +167,15 @@ public:
         Pin p(*this);
         if (!p.slot) { freeze(); return; }
         auto& c = p.slot->ctrl;
+        if (wsg_state(&c) == WSG_REJECTED) {
+            rejected_ = true;
+            reject_reason_ = c.reject_reason;
+            wsg_revoke(&c);
+            p.leave();
+            index = -1;
+            freeze();
+            return;
+        }
         wsg_store(&c.lease_cursor, wsg_load(&c.lease_cursor) + 1);
         if (wsg_state(&c) == WSG_RESERVED)
             wsg_move(&c, WSG_RESERVED, WSG_ACTIVE);
@@ -348,7 +360,8 @@ private:
         explicit Pin(RtClient& c) noexcept
             : slot(c.valid() && wsg_enter(c.arena_, c.index, c.session, c.generation, c.epoch)
                    ? &c.arena_->slots[c.index] : nullptr) {}
-        ~Pin() { if (slot) wsg_leave(slot); }
+        ~Pin() { leave(); }
+        void leave() noexcept { if (slot) { wsg_leave(slot); slot = nullptr; } }
         bool active() const noexcept { return slot && wsg_state(&slot->ctrl) == WSG_ACTIVE; }
     };
 
@@ -403,10 +416,14 @@ private:
                 next_first = frames - count;
         }
         if (next_read < read || next_read > done || !valid() || !p.active()) return false;
+        if (!contiguous_) {
+            if (!++segment_gen_) ++segment_gen_;
+            wsg_store(&s.segment_gen, segment_gen_);
+        }
         for (unsigned i = 0; i < frames; ++i)
             s.in_ring[(base + i) % WSG_RING] = clean(in[i]);
         for (auto hop = base / hop_frames_; hop < end / hop_frames_; ++hop)
-            s.hop_deadlines[hop % 16] = deadline_ns;
+            __atomic_store_n(&s.hop_deadlines[hop % 16], deadline_ns, __ATOMIC_RELAXED);
         wsg_store(&s.deadline_ns, deadline_ns);
         wsg_store(&s.read_cursor, next_read);
         wsg_store(&s.in_cursor, end);
@@ -463,6 +480,8 @@ private:
     uint64_t now_{}, timeouts_[2]{};
     unsigned timeout_count_{};
     bool healthy_{}, restarting_{}, released_{}, tried_{}, locked_{}, paused_{}, outage_{};
+    bool rejected_{};
+    uint32_t reject_reason_{WSG_OK};
     Pause pause_kind_ = Pause::Mute;
 
     struct Bell { float a, b, c, mix, da, db, dc, dm, p, q; };
@@ -475,6 +494,6 @@ private:
     WsgBypassLine line_{};
     float history_[WSG_RING]{}, tail_[wsg_ref_payload::kFade]{};
     unsigned wet_mix_{}, tail_pos_{};
-    uint64_t segment_{}, input_{}, processed_{}, ready_{}, read_{};
+    uint64_t segment_{}, segment_gen_{}, input_{}, processed_{}, ready_{}, read_{};
     bool contiguous_{};
 };

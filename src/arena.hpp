@@ -18,14 +18,15 @@ inline uint64_t mono_ns() {
     return uint64_t(ts.tv_sec)*1000000000+ts.tv_nsec;
 }
 
-// Only an expired, explicitly identified claimant can be unpinned by the
-// daemon. A stopped process, a reused PID, an unknown owner or an ambiguous
-// kernel result must leave the pin intact. Never infer a PID from an epoch.
+// Only an expired, explicitly identified claimant or crashed callback holder
+// can be unpinned by the daemon. A stopped process, a reused PID, an unknown
+// owner or an ambiguous kernel result must leave the pin intact.
 inline bool drain_claim(WsgControl& c) {
     using namespace wsg_claim_detail;
     const auto gate=wsg_load(&c.gate);
     if ((gate & (WSG_STATE_MASK|WSG_PIN)) != (unsigned(WSG_REVOKING)|WSG_PIN)) return false;
-    const auto token=wsg_load(&c.lease_cursor);
+    auto token=wsg_load(&c.owner_token);
+    if (!is_claim_owner(token)) token=wsg_load(&c.lease_cursor);
     if (!is_claim_owner(token)) return false;
     const auto pid=pid_t(token & pid_mask);
     if (token!=owner_token(pid) || kill(pid,0)==0 || errno!=ESRCH) return false;
@@ -40,6 +41,7 @@ inline bool recycle(WsgSlot& s) {
     if (gen==WSG_GEN_MAX || wsg_load(&c.gate)!=wsg_gate(gen,WSG_REVOKING)) return false;
     wsg_store(&c.session_id,0);
     wsg_store(&c.binding_epoch,0);
+    wsg_store(&c.owner_token,wsg_claim_detail::free_cursor(gen+1));
     wsg_store(&c.lease_cursor,wsg_claim_detail::free_cursor(gen+1));
     wsg_store(&c.completed,0); wsg_store(&c.expired,0);
     c.mode=c.backend=c.reject_reason=c.cost_units=0;
@@ -71,12 +73,14 @@ public:
     ArenaOwner(const ArenaOwner&)=delete;
     WsgArena& get() const { return *a; }
     explicit ArenaOwner(const std::string& path, uint32_t total_cost_units,
-                        uint32_t backend_caps_mask, uint32_t engine_count = 1u) {
+                        uint32_t backend_caps_mask, uint32_t engine_count = 1u,
+                        mode_t arena_mode = 0660) {
         try {
-            fd=open(path.c_str(),O_RDWR|O_CREAT|O_CLOEXEC|O_NOFOLLOW,0600);
+            fd=open(path.c_str(),O_RDWR|O_CREAT|O_CLOEXEC|O_NOFOLLOW,arena_mode);
             if (fd<0 || flock(fd,LOCK_EX|LOCK_NB)) throw std::runtime_error("arena open or lock failed");
             struct stat st{};
             if (fstat(fd,&st) || !S_ISREG(st.st_mode)) throw std::runtime_error("invalid arena file");
+            (void)fchmod(fd, arena_mode & 0777);
             bool fresh=st.st_size==0;
             if (fresh ? ftruncate(fd,sizeof(WsgArena))!=0 : size_t(st.st_size)!=sizeof(WsgArena))
                 throw std::runtime_error("wrong arena size");

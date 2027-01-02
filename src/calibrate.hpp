@@ -35,6 +35,7 @@ struct Trial {
 };
 
 inline void pin_dispatcher(int core) {
+    (void)prctl(PR_SET_TIMERSLACK, 1UL, 0UL, 0UL, 0UL);
     if (core < 0) return;
     cpu_set_t cpuset;
     CPU_ZERO(&cpuset);
@@ -42,10 +43,26 @@ inline void pin_dispatcher(int core) {
     if (sched_setaffinity(0, sizeof(cpuset), &cpuset)) throw std::runtime_error("dispatcher affinity");
 }
 
+struct ScopedTempArenaPath {
+    std::string path;
+    explicit ScopedTempArenaPath(uint32_t tag = 0)
+        : path("/dev/shm/openwsg_cal_" + std::to_string(getpid()) + "_" + std::to_string(tag)) {
+        (void)::unlink(path.c_str());
+    }
+    ~ScopedTempArenaPath() { (void)::unlink(path.c_str()); }
+};
+
 inline Trial benchmark(const std::string& path, EngineDispatch& disp, int width, int core) {
-    constexpr uint32_t cal_hop = 192u, cal_delay = 512u, cal_l = 16u, cal_k = 64u, cal_block = 48u;
+    const bool run_a = (disp.mode_mask() & WSG_ACCEL_MODE_BIT_A) != 0;
+    constexpr uint32_t cal_l = 16u, cal_k = 64u, cal_block = 48u;
+    uint32_t cal_hop = 192u;
+    if (!run_a) {
+        cal_hop = std::clamp<uint32_t>(192u, disp.min_hop_frames(),
+                                       std::min<uint32_t>(disp.max_hop_frames(), WSG_RING / 4u));
+    }
+    const uint32_t cal_delay = cal_hop + 192u + cal_l + cal_k + cal_block;
     const uint32_t budget = uint32_t(width) * disp.cost_units();
-    ArenaOwner owner(path, budget, disp.shm_backend(), 1u);
+    ArenaOwner owner(path, budget, WSG_BACKEND_CAP_BIT(disp.shm_backend()), 1u, 0600);
     auto& a = owner.get();
     EdfScheduler edf(a, disp);
     Trial t;
@@ -56,7 +73,7 @@ inline Trial benchmark(const std::string& path, EngineDispatch& disp, int width,
     const auto owner_id = uint64_t(getpid()) << 32;
     uint64_t generations[WSG_SLOTS]{};
     WsgSlotSpec spec{};
-    spec.mode = WSG_MODE_A;
+    spec.mode = run_a ? WSG_MODE_A : WSG_MODE_B;
     spec.backend = disp.shm_backend();
     spec.sample_rate = 48000u;
     spec.channels = 1u;
@@ -90,21 +107,32 @@ inline Trial benchmark(const std::string& path, EngineDispatch& disp, int width,
     auto signals = std::make_unique<WsgRequest[]>(size_t(width));
     WsgReply result{};
     for (int hop = 1; hop <= hops + 32; ++hop) {
-        for (int i = 0; i < width; ++i) {
-            auto& r = signals[size_t(i)];
-            std::memset(&r, 0, sizeof(r));
-            r.seq = uint64_t(hop);
-            r.sample_rate = 48000u;
-            r.channels = 1u;
-            r.hop_frames = cal_hop;
-            // Generic calibration stimulus: 8-byte header + 192 float32 samples
-            const uint32_t hdr[2] = {100u, 300u};
-            std::memcpy(r.payload, hdr, sizeof(hdr));
-            float audio[cal_hop];
-            for (uint32_t k = 0; k < cal_hop; ++k)
-                audio[k] = .15f * std::sin((i + 12) * .003f * ((hop - 1) * cal_hop + k));
-            std::memcpy(r.payload + 8, audio, sizeof(audio));
-            r.payload_bytes = uint32_t(8 + sizeof(audio));
+        if (run_a) {
+            for (int i = 0; i < width; ++i) {
+                auto& r = signals[size_t(i)];
+                std::memset(&r, 0, sizeof(r));
+                r.seq = uint64_t(hop);
+                r.sample_rate = 48000u;
+                r.channels = 1u;
+                r.hop_frames = cal_hop;
+                if (disp.has_calibration_builder()) {
+                    if (disp.build_calibration_request(i, uint32_t(hop), 48000u, cal_hop, &r) != 0 ||
+                        r.payload_bytes > WSG_REQ_MAX_BYTES)
+                        throw std::runtime_error("engine build_calibration_request failed");
+                    r.seq = uint64_t(hop);
+                    r.sample_rate = 48000u;
+                    if (!r.channels) r.channels = 1u;
+                    r.hop_frames = cal_hop;
+                } else {
+                    const uint32_t hdr[2] = {100u, 300u};
+                    std::memcpy(r.payload, hdr, sizeof(hdr));
+                    float audio[192];
+                    for (uint32_t k = 0; k < cal_hop; ++k)
+                        audio[k] = .15f * std::sin((i + 12) * .003f * ((hop - 1) * cal_hop + k));
+                    std::memcpy(r.payload + 8, audio, cal_hop * sizeof(float));
+                    r.payload_bytes = uint32_t(8 + cal_hop * sizeof(float));
+                }
+            }
         }
         auto& h = a.header;
         auto batches = wsg_load(&h.batches);
@@ -113,18 +141,43 @@ inline Trial benchmark(const std::string& path, EngineDispatch& disp, int width,
             auto slot = pin(i);
             auto& s = *slot;
             wsg_store(&s.ctrl.lease_cursor, uint64_t(hop + 1));
-            signals[size_t(i)].deadline_ns = start + window_ns;
-            wsg_post(&s, &signals[size_t(i)]);
+            if (run_a) {
+                signals[size_t(i)].deadline_ns = start + window_ns;
+                wsg_post(&s, &signals[size_t(i)]);
+            } else {
+                auto& st = s.stream;
+                const uint64_t base = uint64_t(hop - 1) * uint64_t(cal_hop);
+                if (hop == 1) wsg_store(&st.segment_gen, 1u);
+                for (uint32_t k = 0; k < cal_hop; ++k)
+                    st.in_ring[(base + k) % WSG_RING] =
+                        .15f * std::sin((i + 12) * .003f * float(base + k));
+                __atomic_store_n(&st.hop_deadlines[(base / cal_hop) % 16], start + window_ns, __ATOMIC_RELAXED);
+                wsg_store(&st.deadline_ns, start + window_ns);
+                wsg_store(&st.read_cursor, base);
+                wsg_store(&st.in_cursor, base + cal_hop);
+            }
         }
         for (int i = 0; i < width; ++i) {
             auto slot = pin(i);
-            while (!wsg_receive(slot.get(), &result)) {
-                if (mono_ns() - start > 1'000'000'000) throw std::runtime_error("calibration stalled");
-                _mm_pause();
+            if (run_a) {
+                while (!wsg_receive(slot.get(), &result)) {
+                    if (mono_ns() - start > 1'000'000'000) throw std::runtime_error("calibration stalled");
+                    _mm_pause();
+                }
+                if (!wsg_reply_envelope_valid(&result, sid, generations[i], owner_id + i + 1,
+                                              uint64_t(hop), UINT64_MAX, WSG_REP_MAX_BYTES))
+                    throw std::runtime_error("engine reply mismatch");
+            } else {
+                const uint64_t target = uint64_t(hop) * uint64_t(cal_hop);
+                while (wsg_load(&slot->stream.wet_cursor) < target) {
+                    if (wsg_load(&slot->stream.consumed_cursor) >= target &&
+                        wsg_load(&slot->stream.wet_cursor) < target)
+                        throw std::runtime_error("engine Mode-B calibration failed");
+                    if (mono_ns() - start > 1'000'000'000) throw std::runtime_error("calibration stalled");
+                    _mm_pause();
+                }
+                wsg_store(&slot->stream.read_cursor, target);
             }
-            if (!wsg_reply_envelope_valid(&result, sid, generations[i], owner_id + i + 1,
-                                          uint64_t(hop), UINT64_MAX, WSG_REP_MAX_BYTES))
-                throw std::runtime_error("engine reply mismatch");
         }
         uint64_t elapsed = mono_ns() - start;
         if (hop <= 32) continue;

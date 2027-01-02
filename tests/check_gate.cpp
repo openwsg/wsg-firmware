@@ -91,7 +91,7 @@ int main(int argc, char** argv) {
         do {
             const auto t = now();
             for (int j = 0; j < n; ++j) clients[j]->tick(t);
-            if (c.ready() || (c.valid() && wsg_state(&arena->slots[c.index].ctrl) == WSG_REJECTED))
+            if (c.ready() || c.rejected())
                 return true;
             usleep(100);
         } while (now() < end);
@@ -110,15 +110,13 @@ int main(int argc, char** argv) {
     if (wsg_load(&h.used_cost_units) != total_units) return 9;
     {
         auto& over = clients[n++].emplace(arena, WSG_MODE_A, WSG_CPU, cpu_hash);
-        if (!wait_decision(over) || !over.valid() ||
-            wsg_state(&arena->slots[over.index].ctrl) != WSG_REJECTED ||
-            arena->slots[over.index].ctrl.reject_reason != WSG_NO_QUOTA) return 10;
+        if (!wait_decision(over) || over.valid() || !over.rejected() ||
+            over.reject_reason() != WSG_NO_QUOTA) return 10;
     }
     {
         auto& bad_eng = clients[n++].emplace(arena, WSG_MODE_A, WSG_CPU, wsg_fnv1a64("openwsg.nonexistent"));
-        if (!wait_decision(bad_eng) || !bad_eng.valid() ||
-            wsg_state(&arena->slots[bad_eng.index].ctrl) != WSG_REJECTED ||
-            arena->slots[bad_eng.index].ctrl.reject_reason != WSG_NO_ENGINE) return 11;
+        if (!wait_decision(bad_eng) || bad_eng.valid() || !bad_eng.rejected() ||
+            bad_eng.reject_reason() != WSG_NO_ENGINE) return 11;
     }
     for (int i = 0; i < n; ++i) clients[i]->release();
     munmap(arena, sizeof(*arena));

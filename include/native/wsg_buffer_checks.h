@@ -3,9 +3,16 @@
 /* Optional C helpers for native descriptors. No ownership or audio copies.
    Capacity remains the caller's responsibility; these records have no length. */
 #include "wsg_audio_buffer.h"
-#include <math.h>
 #include <string.h>
 
+static inline float wsg_clean_sample_bits_(float x){
+    uint32_t u,e;
+    memcpy(&u,&x,sizeof(u));
+    e=(u>>23)&0xFFu;
+    u&=0u-(uint32_t)(e-1u<254u);
+    memcpy(&x,&u,sizeof(x));
+    return x;
+}
 static inline size_t wsg_sample_bytes(const WsgAudioBuffer* a){
     return wsg_is_float32(a)?sizeof(float):sizeof(int16_t);
 }
@@ -40,24 +47,33 @@ static inline int wsg_check_audio(const WsgAudioBuffer* in,unsigned ni,
     return 1;
 }
 static inline float wsg_load_sample(const WsgAudioBuffer* lane,uint32_t frame){
-    const size_t i=(size_t)frame*lane->stride;
+    const int32_t fmt=wsg_sample_format(lane);
+    if(!fmt || !lane->data || lane->stride<=0)return 0.f;
+    const size_t i=(size_t)frame*(size_t)lane->stride;
     const unsigned char* data=(const unsigned char*)lane->data;
-    if(lane->format==WSG_PCM16){
+    if(fmt==WSG_PCM16){
         int16_t sample;
         memcpy(&sample,data+i*sizeof(sample),sizeof(sample));
-        return sample/32768.f;
+        return (float)sample/32768.f;
     }
     float x;
     memcpy(&x,data+i*sizeof(x),sizeof(x));
-    return isfinite(x)?x:0.f;
+    return wsg_clean_sample_bits_(x);
 }
 static inline void wsg_store_sample(const WsgAudioBuffer* lane,uint32_t frame,float x){
-    const size_t i=(size_t)frame*lane->stride;
+    const int32_t fmt=wsg_sample_format(lane);
+    if(!fmt || !lane->data || lane->stride<=0)return;
+    const size_t i=(size_t)frame*(size_t)lane->stride;
     unsigned char* data=(unsigned char*)lane->data;
-    if(!isfinite(x))x=0;
-    if(wsg_is_float32(lane))memcpy(data+i*sizeof(x),&x,sizeof(x));
-    else {
-        const int16_t sample=(int16_t)lroundf(fmaxf(-32768.f,fminf(32767.f,x*32768.f)));
+    x=wsg_clean_sample_bits_(x);
+    if(fmt==WSG_FLOAT32){
+        memcpy(data+i*sizeof(x),&x,sizeof(x));
+    } else {
+        const float scaled=x*32768.f;
+        int16_t sample;
+        if(scaled>=32767.f)sample=32767;
+        else if(scaled<=-32768.f)sample=(int16_t)-32768;
+        else sample=(int16_t)(scaled>=0.f?(scaled+0.5f):(scaled-0.5f));
         memcpy(data+i*sizeof(sample),&sample,sizeof(sample));
     }
 }

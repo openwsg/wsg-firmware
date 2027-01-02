@@ -37,7 +37,7 @@ openwsg-acceld (SCHED_OTHER, dedicated dispatcher + worker P-Cores)
 
 ## Features
 
-- **Pure-SHM v3 Transport (`include/wsg_compute_abi.h`)**: Fixed-size `6,557,696`-byte arena with 80 slots, 64-byte alignment, transparent 4 KiB request / 16 KiB reply payloads, single 64-bit CAS state/generation/pin fencing (`FREE`, `CLAIMING`, `REQUESTED`, `RESERVED`, `ACTIVE`, `SUSPENDED`, `REVOKING`, `QUARANTINED`), and 500 ms orphan claim reclamation.
+- **Pure-SHM v3 Transport (`include/wsg_compute_abi.h`)**: Fixed-size `6,557,696`-byte arena with 80 slots, 64-byte alignment, transparent 4 KiB request / 16 KiB reply payloads, single 64-bit CAS state/generation/pin fencing (`FREE`, `CLAIMING`, `REQUESTED`, `RESERVED`, `REJECTED`, `ACTIVE`, `SUSPENDED`, `REVOKING`), and 500 ms orphan claim/pin reclamation.
 - **Multi-Engine Registry & Engine ABI v2 (`wsg_accel_engine_v2`)**: Loads 1..16 concurrent engines from `engines.json` with SHA-256 verification on both engine `.so` and model pack, supporting CPU synchronous batches and GPU asynchronous `submit_batch` / `poll_completed` backends (`CPU`, `CUDA`, `ROCM`, `VULKAN`, `ORT`).
 - **GPU-First Auto-Routing (`WSG_BACKEND_AUTO`)**: Plugins request compute by engine ID and model digest without hardcoding hardware; `openwsg-acceld` matches an available GPU engine first and falls back to CPU at load time, locking the choice for the slot's lifetime.
 - **Unified Board Cost-Unit Budget & Signed Calibration**: Calibrates real latency deadlines across 8–64 lanes on target hardware (`--calibrate`), seals the result in an Ed25519-signed `board_quota.json`, and enforces `total_cost_units` admission so excess channels receive `NoQuota` instead of overloading active live channels. Muted/bypassed channels retain their reserved quota without executing inference.
@@ -76,7 +76,7 @@ openwsg-acceld --keygen PRIVATE_PEM PUBLIC_PEM
 openwsg-acceld [--calibrate --private-key PEM | --verify] \
                (--engines MANIFEST | --engine SO [--engine-sha256 HEX] --model SHA.wsgm [--cost-units N]) \
                --quota JSON --public-key PEM \
-               [--arena PATH] [--workers N] [--cpu-affinity LIST|0xMASK] [--dispatch-cpu N]
+               [--arena PATH] [--arena-mode 0660] [--workers N] [--cpu-affinity LIST|0xMASK] [--dispatch-cpu N]
 ```
 
 - `--pack MODEL_DIR STORE`: pack raw model files into a content-addressed `<sha256>.wsgm` archive.

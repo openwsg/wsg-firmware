@@ -36,7 +36,8 @@ enum WsgAccelBackendKind {
 };
 
 enum WsgAccelEngineCaps {
-    WSG_ENGINE_CAP_ASYNC_SUBMIT = 1u << 0
+    WSG_ENGINE_CAP_ASYNC_SUBMIT = 1u << 0,
+    WSG_ENGINE_CAP_GPU_DEVICE   = 1u << 1 /* Explicit GPU execution provider for hybrid runtimes (e.g. ORT) */
 };
 
 typedef struct WsgModelBlob {
@@ -124,6 +125,11 @@ typedef struct WsgAccelEngineV2 {
     uint64_t (*inference_ns)(const void* inst);
     /* Cumulative CPU time of persistent worker threads only (ns). */
     uint64_t (*worker_cpu_ns)(const void* inst);
+    /* Optional Mode-A calibration stimulus builder (checked via struct_size).
+     * Populates out_req->payload and out_req->payload_bytes; returns 0 on success. */
+    int (*build_calibration_request)(void* inst, int32_t lane_id, uint32_t hop_index,
+                                     uint32_t sample_rate, uint32_t hop_frames,
+                                     WsgRequest* out_req);
 } WsgAccelEngineV2;
 
 typedef const WsgAccelEngineV2* (*WsgAccelEngineEntryFn)(void);

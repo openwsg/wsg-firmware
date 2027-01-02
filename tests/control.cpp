@@ -265,14 +265,15 @@ int main() {
     quota.reject_reason = WSG_NO_QUOTA;
     CHECK(wsg_move(&quota, WSG_REQUESTED, WSG_REJECTED));
     for (int i = 0; i < 30; ++i) {
-        if (i == 15) {
-            CHECK(quota.lease_cursor > 1 && wsg_state(&quota) == WSG_REJECTED);
+        if (i == 1) {
+            CHECK(denied.rejected() && denied.reject_reason() == WSG_NO_QUOTA &&
+                  denied.index < 0 && wsg_state(&quota) == WSG_REVOKING);
             quota.gate = wsg_gate(wsg_generation(&quota) + 1, WSG_FREE);
         }
         tick(20 * ms);
         off.tick(h.heartbeat_mono_ns);
         denied.tick(h.heartbeat_mono_ns);
-        CHECK(!denied.ready() && off.index < 0 && h.reserve_doorbell == 3);
+        CHECK(!denied.ready() && denied.rejected() && off.index < 0 && h.reserve_doorbell == 3);
     }
     RtClient cancelled(arena.get());
     cancelled.tick(h.heartbeat_mono_ns);
